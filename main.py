@@ -9,6 +9,7 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
+# 1. Cargar variables desde GitHub Secrets
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"]
 SHEET_ID = os.environ["SHEET_ID"]
@@ -19,6 +20,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
 ]
 
+# 2. Autenticar con Google Drive, Sheets y Gemini
 creds = service_account.Credentials.from_service_account_info(CREDS_INFO, scopes=SCOPES)
 drive_service = build("drive", "v3", credentials=creds)
 gc = gspread.authorize(creds)
@@ -26,27 +28,35 @@ sheet = gc.open_by_key(SHEET_ID).sheet1
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 PROMPT = """
-Analiza esta factura o recibo comercial (enfoque contable/fiscal Venezuela y LATAM) y extrae los datos en formato JSON estricto con estas claves exactas:
-{
-  "fecha": "YYYY-MM-DD (fecha de emisión)",
-  "proveedor": "Nombre o razón social del emisor/proveedor (NO el cliente)",
-  "rif": "RIF, NIT o ID fiscal del emisor/proveedor (NO el del cliente)",
-  "numero_factura": "Número de factura o recibo (o 'N/A')",
-  "numero_control": "Número de control fiscal si aparece (o 'N/A')",
-  "monto_exento": "Monto exento numérico sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
-  "base_imponible": "Base imponible gravada numérica sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
-  "iva": "Monto del impuesto/IVA numérico sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
-  "total": "Monto total numérico sin símbolos ni comas de miles, usa punto decimal",
-  "moneda": "Moneda principal de la factura: USD, VES, EUR, etc."
-}
+Analiza esta imagen o documento PDF (enfoque contable/fiscal Venezuela y LATAM).
+Puede contener UNA o VARIAS facturas/recibos en la misma imagen o en distintas páginas.
+
+Extrae TODAS las facturas que aparezcan y devuelve SIEMPRE una LISTA (array) JSON estricta, donde cada elemento tenga estas claves exactas:
+[
+  {
+    "fecha": "YYYY-MM-DD (fecha de emisión)",
+    "proveedor": "Nombre o razón social del emisor/proveedor (NO el cliente)",
+    "rif": "RIF, NIT o ID fiscal del emisor/proveedor (NO el del cliente)",
+    "numero_factura": "Número de factura o recibo (o 'N/A')",
+    "numero_control": "Número de control fiscal si aparece (o 'N/A')",
+    "monto_exento": "Monto exento numérico sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
+    "base_imponible": "Base imponible gravada numérica sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
+    "iva": "Monto del impuesto/IVA numérico sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
+    "total": "Monto total numérico sin símbolos ni comas de miles, usa punto decimal",
+    "moneda": "Moneda principal de la factura: USD, VES, EUR, etc."
+  }
+]
+
 Reglas estrictas:
-- Si la factura tiene montos en USD y una nota referencial en Bolívares (VES/Bs.), extrae los montos de la moneda principal de facturación.
+- Si solo hay una factura, devuelve igualmente una lista con 1 solo objeto: [{...}].
+- Si una factura tiene montos en USD y una nota referencial en Bolívares (VES/Bs.), extrae los montos de la moneda principal de facturación.
 - Nunca incluyas símbolos de moneda ni separadores de miles en los números (ejemplo correcto: 2100.00).
 - Si algún campo de texto no aparece, coloca "N/A". Si un monto no aparece, coloca "0.00".
 """
 
 
 def main():
+    # Leer File_IDs ya procesados (Columna L / 12) para evitar duplicados
     processed_ids = set(sheet.col_values(12)[1:])
 
     query = (
@@ -58,13 +68,13 @@ def main():
     ).execute()
     files = results.get("files", [])
 
-    nuevos = 0
+    nuevas_facturas = 0
     for f in files:
         file_id = f["id"]
         if file_id in processed_ids:
             continue
 
-        print(f"Procesando: {f['name']}...")
+        print(f"Procesando archivo: {f['name']}...")
         try:
             request = drive_service.files().get_media(fileId=file_id)
             fh = io.BytesIO()
@@ -82,32 +92,38 @@ def main():
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
 
-            data = json.loads(response.text)
-            fila = [
-                data.get("fecha", "N/A"),
-                data.get("proveedor", "N/A"),
-                data.get("rif", "N/A"),
-                data.get("numero_factura", "N/A"),
-                data.get("numero_control", "N/A"),
-                data.get("monto_exento", "0.00"),
-                data.get("base_imponible", "0.00"),
-                data.get("iva", "0.00"),
-                data.get("total", "0.00"),
-                data.get("moneda", "N/A"),
-                f.get("webViewLink", ""),
-                file_id,
-            ]
-            sheet.append_row(fila, value_input_option="USER_ENTERED")
-            nuevos += 1
-            print(f"Guardado: {data.get('proveedor')} | Factura: {data.get('numero_factura')} | Total: {data.get('total')} {data.get('moneda')}")
+            facturas = json.loads(response.text)
+            # Respaldo por si el modelo llegara a devolver un objeto suelto en vez de lista
+            if isinstance(facturas, dict):
+                facturas = [facturas]
 
+            for data in facturas:
+                fila = [
+                    data.get("fecha", "N/A"),
+                    data.get("proveedor", "N/A"),
+                    data.get("rif", "N/A"),
+                    data.get("numero_factura", "N/A"),
+                    data.get("numero_control", "N/A"),
+                    data.get("monto_exento", "0.00"),
+                    data.get("base_imponible", "0.00"),
+                    data.get("iva", "0.00"),
+                    data.get("total", "0.00"),
+                    data.get("moneda", "N/A"),
+                    f.get("webViewLink", ""),
+                    file_id,
+                ]
+                sheet.append_row(fila, value_input_option="USER_ENTERED")
+                nuevas_facturas += 1
+                print(f"  -> Guardada: {data.get('proveedor')} | Factura: {data.get('numero_factura')} | Total: {data.get('total')} {data.get('moneda')}")
+
+            # Pausa de seguridad de 5 segundos para respetar el límite de 15 RPM
             time.sleep(5)
 
         except Exception as e:
             print(f"Error procesando {f['name']}: {e}")
             continue
 
-    print(f"Proceso finalizado. Facturas nuevas registradas: {nuevos}")
+    print(f"Proceso finalizado. Total de facturas nuevas registradas: {nuevas_facturas}")
 
 
 if __name__ == "__main__":
