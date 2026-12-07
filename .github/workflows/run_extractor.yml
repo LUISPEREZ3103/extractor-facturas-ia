@@ -2,8 +2,8 @@ name: Extractor de Facturas IA
 
 on:
   schedule:
-    - cron: '0 * * * *' # Se ejecuta automáticamente cada hora
-  workflow_dispatch:    # Permite ejecutarlo manualmente con un botón
+    - cron: '0 23 * * *' # Se ejecuta todos los días a las 7:00 PM (Venezuela)
+  workflow_dispatch:     # Permite ejecutarlo manualmente con un botón
 
 jobs:
   run-script:
