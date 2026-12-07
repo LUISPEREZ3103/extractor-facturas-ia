@@ -109,7 +109,7 @@ def main():
                     data.get("iva", "0.00"),
                     data.get("total", "0.00"),
                     data.get("moneda", "N/A"),
-                    f'=HYPERLINK("{f.get("webViewLink", "")}", "{f.get("name", "Ver factura").replace(chr(34), "")}")',                    file_id,
+                    f.get("webViewLink", "")
                 ]
                 sheet.append_row(fila, value_input_option="USER_ENTERED")
                 nuevas_facturas += 1
