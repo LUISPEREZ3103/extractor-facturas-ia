@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone, timedelta
 import gspread
@@ -66,6 +67,15 @@ def a_numero(valor):
         return 0.0
 
 
+def clave_factura(rif, num_factura):
+    r = re.sub(r"[^A-Z0-9]", "", str(rif or "").upper())
+    n = re.sub(r"[^A-Z0-9]", "", str(num_factura or "").upper())
+    invalidos = ("", "NA", "NONE", "NULL")
+    if r in invalidos or n in invalidos:
+        return None
+    return f"{r}|{n}"
+
+
 def es_factura_valida(data):
     total = a_numero(data.get("total", "0"))
     rif = str(data.get("rif", "N/A")).strip().upper()
@@ -106,6 +116,56 @@ def obtener_hoja_avisos():
         return hoja_avisos
 
 
+def obtener_hoja_control():
+    try:
+        return workbook.worksheet("Control_Archivos")
+    except gspread.WorksheetNotFound:
+        hoja_control = workbook.add_worksheet(title="Control_Archivos", rows=500, cols=3)
+        hoja_control.append_row(
+            ["File_ID", "Archivo", "Facturas_Esperadas"],
+            value_input_option="USER_ENTERED",
+        )
+        try:
+            hoja_control.hide()
+        except Exception:
+            pass
+        return hoja_control
+
+
+def cargar_control_archivos(hoja_control):
+    control = {}
+    filas = hoja_control.get_all_values()
+    for idx, fila in enumerate(filas[1:], start=2):
+        if len(fila) >= 3 and fila[0].strip():
+            try:
+                esperadas = int(fila[2])
+            except ValueError:
+                esperadas = 0
+            control[fila[0].strip()] = {
+                "fila": idx,
+                "nombre": fila[1].strip(),
+                "esperadas": esperadas,
+            }
+    return control
+
+
+def guardar_en_control(hoja_control, control, file_id, nombre_archivo, esperadas):
+    if file_id in control:
+        fila_idx = control[file_id]["fila"]
+        hoja_control.update_cell(fila_idx, 3, esperadas)
+        control[file_id]["esperadas"] = esperadas
+    else:
+        hoja_control.append_row(
+            [file_id, nombre_archivo, esperadas],
+            value_input_option="USER_ENTERED",
+        )
+        control[file_id] = {
+            "fila": len(control) + 2,
+            "nombre": nombre_archivo,
+            "esperadas": esperadas,
+        }
+
+
 def obtener_archivos_ignorados():
     try:
         hoja_avisos = obtener_hoja_avisos()
@@ -133,8 +193,22 @@ def registrar_aviso(nombre_archivo, estado, detalle):
 
 
 def main():
-    # Leer File_IDs ya procesados (Columna L / 12) y archivos ya ignorados
-    processed_ids = set(sheet.col_values(12)[1:])
+    # Leer estado actual de Hoja 1 (una sola llamada)
+    filas_hoja = sheet.get_all_values()[1:]
+    conteo_actual = {}
+    claves_existentes = set()
+
+    for fila in filas_hoja:
+        if len(fila) >= 4:
+            clave = clave_factura(fila[2], fila[3])
+            if clave:
+                claves_existentes.add(clave)
+        if len(fila) >= 12 and fila[11].strip():
+            fid = fila[11].strip()
+            conteo_actual[fid] = conteo_actual.get(fid, 0) + 1
+
+    hoja_control = obtener_hoja_control()
+    control = cargar_control_archivos(hoja_control)
     ignored_files = obtener_archivos_ignorados()
 
     query = (
@@ -145,8 +219,16 @@ def main():
         q=query, fields="files(id, name, mimeType, webViewLink)"
     ).execute()
     files = results.get("files", [])
+    mapa_nombres = {f["id"]: f["name"] for f in files}
+
+    # Sincronizar archivos que ya existían en Hoja 1 antes de crear Control_Archivos
+    for fid, cant in conteo_actual.items():
+        if fid not in control:
+            guardar_en_control(hoja_control, control, fid, mapa_nombres.get(fid, "Archivo previo"), cant)
 
     nuevas_facturas = 0
+    restauradas = 0
+    duplicados = 0
     alertas_cuadre = 0
     ignorados = 0
     errores = 0
@@ -155,10 +237,24 @@ def main():
         file_id = f["id"]
         nombre_archivo = f["name"]
 
-        if file_id in processed_ids or nombre_archivo in ignored_files:
+        if nombre_archivo in ignored_files:
             continue
 
-        print(f"Procesando archivo: {nombre_archivo}...")
+        actuales = conteo_actual.get(file_id, 0)
+        modo_restauracion = False
+
+        if file_id in control:
+            esperadas = control[file_id]["esperadas"]
+            if actuales >= esperadas:
+                continue  # Archivo completo (0 llamadas a Gemini)
+            modo_restauracion = True
+            print(
+                f"Detectadas filas faltantes en '{nombre_archivo}' "
+                f"({actuales}/{esperadas}). Iniciando restauración..."
+            )
+        else:
+            print(f"Procesando archivo nuevo: {nombre_archivo}...")
+
         try:
             request = drive_service.files().get_media(fileId=file_id)
             fh = io.BytesIO()
@@ -203,7 +299,24 @@ def main():
                 registrar_aviso(nombre_archivo, "IGNORADO", msg)
                 continue
 
+            guardadas_archivo = 0
+
             for data in facturas_validas:
+                clave = clave_factura(data.get("rif", ""), data.get("numero_factura", ""))
+                if clave and clave in claves_existentes:
+                    if modo_restauracion:
+                        # Esta factura seguía intacta en Hoja 1; la omitimos sin duplicar
+                        continue
+                    duplicados += 1
+                    msg_dup = (
+                        f"Factura duplicada bloqueada: {data.get('proveedor', 'N/A')} "
+                        f"(RIF {data.get('rif', 'N/A')} | Fact. {data.get('numero_factura', 'N/A')}) "
+                        f"ya existe en Hoja 1."
+                    )
+                    print(f"  [DUPLICADO] {msg_dup}")
+                    registrar_aviso(nombre_archivo, "DUPLICADO", msg_dup)
+                    continue
+
                 fila = [
                     data.get("fecha", "N/A"),
                     data.get("proveedor", "N/A"),
@@ -219,14 +332,33 @@ def main():
                     file_id,
                 ]
                 sheet.append_row(fila, value_input_option="USER_ENTERED")
-                nuevas_facturas += 1
-                print(f"  -> Guardada: {data.get('proveedor')} | Factura: {data.get('numero_factura')} | Total: {data.get('total')} {data.get('moneda')}")
+                guardadas_archivo += 1
+                if clave:
+                    claves_existentes.add(clave)
+
+                if modo_restauracion:
+                    restauradas += 1
+                    print(f"  -> Restaurada: {data.get('proveedor')} | Factura: {data.get('numero_factura')}")
+                else:
+                    nuevas_facturas += 1
+                    print(f"  -> Guardada: {data.get('proveedor')} | Factura: {data.get('numero_factura')} | Total: {data.get('total')} {data.get('moneda')}")
 
                 alerta = validar_cuadre_contable(data)
                 if alerta:
                     alertas_cuadre += 1
                     print(f"  [REVISAR] {alerta}")
                     registrar_aviso(nombre_archivo, "REVISAR", alerta)
+
+            # Actualizar conteo esperado en Control_Archivos
+            total_final_archivo = actuales + guardadas_archivo
+            guardar_en_control(hoja_control, control, file_id, nombre_archivo, total_final_archivo)
+
+            if modo_restauracion and guardadas_archivo > 0:
+                registrar_aviso(
+                    nombre_archivo,
+                    "RESTAURADO",
+                    f"Se detectaron filas eliminadas en Hoja 1 y se restauró automáticamente {guardadas_archivo} factura(s) faltante(s).",
+                )
 
             time.sleep(5)
 
@@ -243,8 +375,9 @@ def main():
             continue
 
     print(
-        f"Proceso finalizado. Facturas nuevas: {nuevas_facturas} | "
-        f"Alertas contables: {alertas_cuadre} | Ignorados: {ignorados} | Errores: {errores}"
+        f"Proceso finalizado. Nuevas: {nuevas_facturas} | Restauradas: {restauradas} | "
+        f"Duplicados bloqueados: {duplicados} | Alertas contables: {alertas_cuadre} | "
+        f"Ignorados: {ignorados} | Errores: {errores}"
     )
 
 
