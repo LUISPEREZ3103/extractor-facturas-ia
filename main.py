@@ -2,6 +2,7 @@ import io
 import json
 import os
 import time
+from datetime import datetime, timezone, timedelta
 import gspread
 from google import genai
 from google.genai import types
@@ -24,7 +25,8 @@ SCOPES = [
 creds = service_account.Credentials.from_service_account_info(CREDS_INFO, scopes=SCOPES)
 drive_service = build("drive", "v3", credentials=creds)
 gc = gspread.authorize(creds)
-sheet = gc.open_by_key(SHEET_ID).sheet1
+workbook = gc.open_by_key(SHEET_ID)
+sheet = workbook.sheet1
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 PROMPT = """
@@ -55,6 +57,31 @@ Reglas estrictas:
 """
 
 
+def obtener_hoja_avisos():
+    try:
+        return workbook.worksheet("Avisos_Sistema")
+    except gspread.WorksheetNotFound:
+        hoja_avisos = workbook.add_worksheet(title="Avisos_Sistema", rows=200, cols=4)
+        hoja_avisos.append_row(
+            ["Fecha y Hora", "Archivo", "Estado", "Detalle del Aviso"],
+            value_input_option="USER_ENTERED",
+        )
+        return hoja_avisos
+
+
+def registrar_aviso(nombre_archivo, estado, detalle):
+    try:
+        tz_vet = timezone(timedelta(hours=-4))
+        ahora = datetime.now(tz_vet).strftime("%Y-%m-%d %H:%M:%S")
+        hoja_avisos = obtener_hoja_avisos()
+        hoja_avisos.append_row(
+            [ahora, nombre_archivo, estado, str(detalle)[:300]],
+            value_input_option="USER_ENTERED",
+        )
+    except Exception as e:
+        print(f"  [WARN] No se pudo escribir el aviso en Sheets: {e}")
+
+
 def main():
     # Leer File_IDs ya procesados (Columna L / 12) para evitar duplicados
     processed_ids = set(sheet.col_values(12)[1:])
@@ -69,6 +96,8 @@ def main():
     files = results.get("files", [])
 
     nuevas_facturas = 0
+    errores = 0
+
     for f in files:
         file_id = f["id"]
         if file_id in processed_ids:
@@ -83,19 +112,35 @@ def main():
             while not done:
                 _, done = downloader.next_chunk()
 
-            response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=[
-                    types.Part.from_bytes(data=fh.getvalue(), mime_type=f["mimeType"]),
-                    PROMPT,
-                ],
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
+            # Reintento automático (hasta 2 intentos) ante fallos temporales de la API
+            response = None
+            ultimo_error = None
+            for intento in range(1, 3):
+                try:
+                    response = client.models.generate_content(
+                        model="gemini-3.5-flash-lite",
+                        contents=[
+                            types.Part.from_bytes(data=fh.getvalue(), mime_type=f["mimeType"]),
+                            PROMPT,
+                        ],
+                        config=types.GenerateContentConfig(response_mime_type="application/json"),
+                    )
+                    break
+                except Exception as err_api:
+                    ultimo_error = err_api
+                    print(f"  [AVISO] Intento {intento} fallido en {f['name']}: {err_api}")
+                    if intento < 2:
+                        time.sleep(6)
+
+            if response is None:
+                raise RuntimeError(f"Error de conexión o cuota con IA tras reintentos: {ultimo_error}")
 
             facturas = json.loads(response.text)
-            # Respaldo por si el modelo llegara a devolver un objeto suelto en vez de lista
             if isinstance(facturas, dict):
                 facturas = [facturas]
+
+            if not facturas:
+                raise ValueError("No se detectaron datos de factura válidos en el documento.")
 
             for data in facturas:
                 fila = [
@@ -110,19 +155,27 @@ def main():
                     data.get("total", "0.00"),
                     data.get("moneda", "N/A"),
                     f'=HYPERLINK("{f.get("webViewLink", "")}", "{f.get("name", "Ver factura").replace(chr(34), "")}")',
+                    file_id,
                 ]
                 sheet.append_row(fila, value_input_option="USER_ENTERED")
                 nuevas_facturas += 1
                 print(f"  -> Guardada: {data.get('proveedor')} | Factura: {data.get('numero_factura')} | Total: {data.get('total')} {data.get('moneda')}")
 
-            # Pausa de seguridad de 5 segundos para respetar el límite de 15 RPM
             time.sleep(5)
 
+        except json.JSONDecodeError:
+            errores += 1
+            msg = "El archivo está borroso o no tiene estructura legible de factura."
+            print(f"  [ERROR] {f['name']}: {msg}")
+            registrar_aviso(f["name"], "ERROR", msg)
+            continue
         except Exception as e:
-            print(f"Error procesando {f['name']}: {e}")
+            errores += 1
+            print(f"  [ERROR] {f['name']}: {e}")
+            registrar_aviso(f["name"], "ERROR", str(e))
             continue
 
-    print(f"Proceso finalizado. Total de facturas nuevas registradas: {nuevas_facturas}")
+    print(f"Proceso finalizado. Facturas nuevas: {nuevas_facturas} | Archivos con error: {errores}")
 
 
 if __name__ == "__main__":
