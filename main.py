@@ -50,11 +50,48 @@ Extrae TODAS las facturas que aparezcan y devuelve SIEMPRE una LISTA (array) JSO
 ]
 
 Reglas estrictas:
+- MUY IMPORTANTE: Si la imagen o PDF NO es una factura, recibo ni comprobante de compra/gasto (por ejemplo: un memorándum, circular, carta, foto personal o documento sin montos fiscales), devuelve EXCLUSIVAMENTE una lista vacía: []. No inventes datos ni rellenes con N/A.
 - Si solo hay una factura, devuelve igualmente una lista con 1 solo objeto: [{...}].
 - Si una factura tiene montos en USD y una nota referencial en Bolívares (VES/Bs.), extrae los montos de la moneda principal de facturación.
 - Nunca incluyas símbolos de moneda ni separadores de miles en los números (ejemplo correcto: 2100.00).
-- Si algún campo de texto no aparece, coloca "N/A". Si un monto no aparece, coloca "0.00".
+- Si algún campo de texto no aparece en una factura real, coloca "N/A". Si un monto no aparece, coloca "0.00".
 """
+
+
+def a_numero(valor):
+    try:
+        limpio = str(valor).replace(",", "").strip()
+        return float(limpio) if limpio and limpio.upper() != "N/A" else 0.0
+    except ValueError:
+        return 0.0
+
+
+def es_factura_valida(data):
+    total = a_numero(data.get("total", "0"))
+    rif = str(data.get("rif", "N/A")).strip().upper()
+    num_factura = str(data.get("numero_factura", "N/A")).strip().upper()
+    if total <= 0 and rif in ("", "N/A", "NONE") and num_factura in ("", "N/A", "NONE"):
+        return False
+    return True
+
+
+def validar_cuadre_contable(data):
+    exento = a_numero(data.get("monto_exento", "0"))
+    base = a_numero(data.get("base_imponible", "0"))
+    iva = a_numero(data.get("iva", "0"))
+    total = a_numero(data.get("total", "0"))
+
+    suma = round(exento + base + iva, 2)
+    diferencia = round(total - suma, 2)
+
+    if abs(diferencia) > 0.02:
+        return (
+            f"Descuadre en {data.get('proveedor', 'N/A')} "
+            f"(Fact. {data.get('numero_factura', 'N/A')}): "
+            f"Exento ({exento:.2f}) + Base ({base:.2f}) + IVA ({iva:.2f}) = {suma:.2f}, "
+            f"pero Total indica {total:.2f} (Dif: {diferencia:+.2f})."
+        )
+    return None
 
 
 def obtener_hoja_avisos():
@@ -67,6 +104,19 @@ def obtener_hoja_avisos():
             value_input_option="USER_ENTERED",
         )
         return hoja_avisos
+
+
+def obtener_archivos_ignorados():
+    try:
+        hoja_avisos = obtener_hoja_avisos()
+        filas = hoja_avisos.get_all_values()[1:]
+        return {
+            fila[1].strip()
+            for fila in filas
+            if len(fila) >= 3 and fila[2].strip().upper() == "IGNORADO"
+        }
+    except Exception:
+        return set()
 
 
 def registrar_aviso(nombre_archivo, estado, detalle):
@@ -83,8 +133,9 @@ def registrar_aviso(nombre_archivo, estado, detalle):
 
 
 def main():
-    # Leer File_IDs ya procesados (Columna L / 12) para evitar duplicados
+    # Leer File_IDs ya procesados (Columna L / 12) y archivos ya ignorados
     processed_ids = set(sheet.col_values(12)[1:])
+    ignored_files = obtener_archivos_ignorados()
 
     query = (
         f"'{DRIVE_FOLDER_ID}' in parents and trashed = false and "
@@ -96,14 +147,18 @@ def main():
     files = results.get("files", [])
 
     nuevas_facturas = 0
+    alertas_cuadre = 0
+    ignorados = 0
     errores = 0
 
     for f in files:
         file_id = f["id"]
-        if file_id in processed_ids:
+        nombre_archivo = f["name"]
+
+        if file_id in processed_ids or nombre_archivo in ignored_files:
             continue
 
-        print(f"Procesando archivo: {f['name']}...")
+        print(f"Procesando archivo: {nombre_archivo}...")
         try:
             request = drive_service.files().get_media(fileId=file_id)
             fh = io.BytesIO()
@@ -128,7 +183,7 @@ def main():
                     break
                 except Exception as err_api:
                     ultimo_error = err_api
-                    print(f"  [AVISO] Intento {intento} fallido en {f['name']}: {err_api}")
+                    print(f"  [AVISO] Intento {intento} fallido en {nombre_archivo}: {err_api}")
                     if intento < 2:
                         time.sleep(6)
 
@@ -139,10 +194,16 @@ def main():
             if isinstance(facturas, dict):
                 facturas = [facturas]
 
-            if not facturas:
-                raise ValueError("No se detectaron datos de factura válidos en el documento.")
+            facturas_validas = [d for d in facturas if isinstance(d, dict) and es_factura_valida(d)]
 
-            for data in facturas:
+            if not facturas_validas:
+                ignorados += 1
+                msg = "El archivo no corresponde a una factura o recibo válido (sin montos ni datos fiscales)."
+                print(f"  [IGNORADO] {nombre_archivo}: {msg}")
+                registrar_aviso(nombre_archivo, "IGNORADO", msg)
+                continue
+
+            for data in facturas_validas:
                 fila = [
                     data.get("fecha", "N/A"),
                     data.get("proveedor", "N/A"),
@@ -154,28 +215,37 @@ def main():
                     data.get("iva", "0.00"),
                     data.get("total", "0.00"),
                     data.get("moneda", "N/A"),
-                    f'=HYPERLINK("{f.get("webViewLink", "")}", "{f.get("name", "Ver factura").replace(chr(34), "")}")',
+                    f'=HYPERLINK("{f.get("webViewLink", "")}", "{nombre_archivo.replace(chr(34), "")}")',
                     file_id,
                 ]
                 sheet.append_row(fila, value_input_option="USER_ENTERED")
                 nuevas_facturas += 1
                 print(f"  -> Guardada: {data.get('proveedor')} | Factura: {data.get('numero_factura')} | Total: {data.get('total')} {data.get('moneda')}")
 
+                alerta = validar_cuadre_contable(data)
+                if alerta:
+                    alertas_cuadre += 1
+                    print(f"  [REVISAR] {alerta}")
+                    registrar_aviso(nombre_archivo, "REVISAR", alerta)
+
             time.sleep(5)
 
         except json.JSONDecodeError:
             errores += 1
             msg = "El archivo está borroso o no tiene estructura legible de factura."
-            print(f"  [ERROR] {f['name']}: {msg}")
-            registrar_aviso(f["name"], "ERROR", msg)
+            print(f"  [ERROR] {nombre_archivo}: {msg}")
+            registrar_aviso(nombre_archivo, "ERROR", msg)
             continue
         except Exception as e:
             errores += 1
-            print(f"  [ERROR] {f['name']}: {e}")
-            registrar_aviso(f["name"], "ERROR", str(e))
+            print(f"  [ERROR] {nombre_archivo}: {e}")
+            registrar_aviso(nombre_archivo, "ERROR", str(e))
             continue
 
-    print(f"Proceso finalizado. Facturas nuevas: {nuevas_facturas} | Archivos con error: {errores}")
+    print(
+        f"Proceso finalizado. Facturas nuevas: {nuevas_facturas} | "
+        f"Alertas contables: {alertas_cuadre} | Ignorados: {ignorados} | Errores: {errores}"
+    )
 
 
 if __name__ == "__main__":
