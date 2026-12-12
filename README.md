@@ -1,6 +1,6 @@
 # Extractor Automático de Facturas con IA
 
-Flujo automatizado 100 % en la nube desarrollado en **Python** y **GitHub Actions** que monitorea una carpeta de **Google Drive**, extrae datos fiscales de facturas y recibos (PDF o imágenes) mediante **Google Gemini (Multimodal)** y los registra ordenadamente en **Google Sheets**[cite: 7].
+Flujo automatizado 100 % en la nube desarrollado en **Python** y **GitHub Actions** que monitorea una carpeta de **Google Drive**, extrae datos fiscales de facturas y recibos (PDF o imágenes) mediante **Google Gemini (Multimodal)** y los registra ordenadamente en **Google Sheets**.
 
 ## Funcionalidades Principales
 * **Soporte multipágina y multi-factura:** Detecta y separa una o varias facturas dentro de un mismo archivo PDF o imagen.
