@@ -5,6 +5,7 @@ Flujo automatizado 100 % en la nube desarrollado en **Python** y **GitHub Action
 ## Funcionalidades Principales
 * **Soporte multipágina y multi-factura:** Detecta y separa una o varias facturas dentro de un mismo archivo PDF o imagen.
 * **Extracción contable estructurada:** Identifica Fecha, Proveedor, RIF, N.° de Factura, N.° de Control, Monto Exento, Base Imponible, IVA, Total, Moneda y genera un enlace directo (`=HYPERLINK`) al archivo original.
+* **Auto-configuración de columnas:** Si la hoja de cálculo está en blanco, genera automáticamente los 12 encabezados (`Fecha` hasta `File_ID`) en su primera ejecución.
 * **Validación contable automática:** Verifica que `Monto Exento + Base Imponible + IVA = Total`; si detecta un descuadre, registra una alerta en la pestaña `Avisos_Sistema`.
 * **Control anti-duplicados y auto-restauración:** Evita reprocesar archivos ya leídos (`File_ID`), bloquea facturas repetidas por contenido (`RIF + N.° de Factura`) y restaura filas eliminadas por accidente mediante la hoja auxiliar oculta `Control_Archivos`.
 * **Filtro anti-basura y manejo de errores:** Descarta documentos que no son facturas, realiza reintentos ante fallos temporales de la API y guarda una bitácora de avisos en `Avisos_Sistema`.
@@ -23,8 +24,17 @@ Flujo automatizado 100 % en la nube desarrollado en **Python** y **GitHub Action
 2. **Google AI Studio:**
    * Genera tu clave gratuita de API (`GEMINI_API_KEY`).
 3. **Google Drive y Google Sheets:**
-   * Crea una carpeta `Facturas_Entrada` (copia su `DRIVE_FOLDER_ID` de la URL) y una hoja de cálculo de Google Sheets totalmente en blanco (copia su `SHEET_ID` de la URL). *(El script creará automáticamente los 12 encabezados de la fila 1 en su primera ejecución)*.
+   * Crea una carpeta `Facturas_Entrada` en Google Drive (copia su `DRIVE_FOLDER_ID` de la URL) y una hoja de cálculo de Google Sheets totalmente en blanco (copia su `SHEET_ID` de la URL).
    * Comparte tanto la carpeta como la hoja con el correo de la Cuenta de Servicio (`...@...iam.gserviceaccount.com`) con permiso de **Editor**.
+
+## Ejecución Automática en la Nube (GitHub Actions)
+1. Haz un **Fork** de este repositorio (o súbelo a tu cuenta).
+2. Ve a `Settings → Secrets and variables → Actions` y crea estos 4 secretos:
+   * `GEMINI_API_KEY`: Tu clave de API de Google AI Studio.
+   * `DRIVE_FOLDER_ID`: El ID de tu carpeta `Facturas_Entrada` en Google Drive.
+   * `SHEET_ID`: El ID de tu hoja de cálculo en Google Sheets.
+   * `GOOGLE_CREDENTIALS_JSON`: El contenido completo del archivo `.json` de tu Cuenta de Servicio (empezando con `{` y terminando con `}`).
+3. Ve a la pestaña **Actions**, habilita los workflows si es un fork, sube una factura de prueba a tu carpeta de Drive y pulsa **Extractor de Facturas IA → Run workflow**.
 
 ## Ejecución Local (Clonar y Ejecutar)
 1. Clona el repositorio e instala las dependencias:
