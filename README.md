@@ -8,7 +8,7 @@ Flujo automatizado 100 % en la nube desarrollado en **Python** y **GitHub Action
 * **Validación contable automática:** Verifica que `Monto Exento + Base Imponible + IVA = Total`; si detecta un descuadre, registra una alerta en la pestaña `Avisos_Sistema`.
 * **Control anti-duplicados y auto-restauración:** Evita reprocesar archivos ya leídos (`File_ID`), bloquea facturas repetidas por contenido (`RIF + N.° de Factura`) y restaura filas eliminadas por accidente mediante la hoja auxiliar oculta `Control_Archivos`.
 * **Filtro anti-basura y manejo de errores:** Descarta documentos que no son facturas, realiza reintentos ante fallos temporales de la API y guarda una bitácora de avisos en `Avisos_Sistema`.
-* **Ejecución desatendida (CI/CD):** Corre automáticamente en horario programado mediante **GitHub Actions** o bajo demanda[cite: 7].
+* **Ejecución desatendida (CI/CD):** Corre automáticamente en horario programado mediante **GitHub Actions** o bajo demanda.
 
 ## Tecnologías Utilizadas
 * **Python 3.11** (`google-genai`, `google-api-python-client`, `google-auth`, `gspread`)
@@ -24,7 +24,7 @@ Flujo automatizado 100 % en la nube desarrollado en **Python** y **GitHub Action
    * Genera tu clave gratuita de API (`GEMINI_API_KEY`).
 3. **Google Drive y Google Sheets:**
    * Crea una carpeta `Facturas_Entrada` (copia su `DRIVE_FOLDER_ID` de la URL) y una hoja de cálculo de Google Sheets totalmente en blanco (copia su `SHEET_ID` de la URL). *(El script creará automáticamente los 12 encabezados de la fila 1 en su primera ejecución)*.
-   * Comparte tanto la carpeta como la hoja con el correo de la Cuenta de Servicio (`...@...iam.gserviceaccount.com`) con permiso de **Editor**[cite: 5].
+   * Comparte tanto la carpeta como la hoja con el correo de la Cuenta de Servicio (`...@...iam.gserviceaccount.com`) con permiso de **Editor**.
 
 ## Ejecución Local (Clonar y Ejecutar)
 1. Clona el repositorio e instala las dependencias:
