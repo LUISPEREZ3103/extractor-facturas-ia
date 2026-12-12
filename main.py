@@ -1,3 +1,197 @@
+import io
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone, timedelta
+import gspread
+from google import genai
+from google.genai import types
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload
+
+# 1. Cargar variables desde GitHub Secrets o entorno local
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"]
+SHEET_ID = os.environ["SHEET_ID"]
+CREDS_INFO = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
+
+SCOPES = [
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/spreadsheets",
+]
+
+# 2. Autenticar con Google Drive, Sheets y Gemini
+creds = service_account.Credentials.from_service_account_info(CREDS_INFO, scopes=SCOPES)
+drive_service = build("drive", "v3", credentials=creds)
+gc = gspread.authorize(creds)
+workbook = gc.open_by_key(SHEET_ID)
+sheet = workbook.sheet1
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+PROMPT = """
+Analiza esta imagen o documento PDF (enfoque contable/fiscal Venezuela y LATAM).
+Puede contener UNA o VARIAS facturas/recibos en la misma imagen o en distintas páginas.
+
+Extrae TODAS las facturas que aparezcan y devuelve SIEMPRE una LISTA (array) JSON estricta, donde cada elemento tenga estas claves exactas:
+[
+  {
+    "fecha": "YYYY-MM-DD (fecha de emisión)",
+    "proveedor": "Nombre o razón social del emisor/proveedor (NO el cliente)",
+    "rif": "RIF, NIT o ID fiscal del emisor/proveedor (NO el del cliente)",
+    "numero_factura": "Número de factura o recibo (o 'N/A')",
+    "numero_control": "Número de control fiscal si aparece (o 'N/A')",
+    "monto_exento": "Monto exento numérico sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
+    "base_imponible": "Base imponible gravada numérica sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
+    "iva": "Monto del impuesto/IVA numérico sin símbolos ni comas de miles, usa punto decimal (o '0.00')",
+    "total": "Monto total numérico sin símbolos ni comas de miles, usa punto decimal",
+    "moneda": "Moneda principal de la factura: USD, VES, EUR, etc."
+  }
+]
+
+Reglas estrictas:
+- MUY IMPORTANTE: Si la imagen o PDF NO es una factura, recibo ni comprobante de compra/gasto (por ejemplo: un memorándum, circular, carta, foto personal o documento sin montos fiscales), devuelve EXCLUSIVAMENTE una lista vacía: []. No inventes datos ni rellenes con N/A.
+- Si solo hay una factura, devuelve igualmente una lista con 1 solo objeto: [{...}].
+- Si una factura tiene montos en USD y una nota referencial en Bolívares (VES/Bs.), extrae los montos de la moneda principal de facturación.
+- Nunca incluyas símbolos de moneda ni separadores de miles en los números (ejemplo correcto: 2100.00).
+- Si algún campo de texto no aparece en una factura real, coloca "N/A". Si un monto no aparece, coloca "0.00".
+"""
+
+
+def a_numero(valor):
+    try:
+        limpio = str(valor).replace(",", "").strip()
+        return float(limpio) if limpio and limpio.upper() != "N/A" else 0.0
+    except ValueError:
+        return 0.0
+
+
+def clave_factura(rif, num_factura):
+    r = re.sub(r"[^A-Z0-9]", "", str(rif or "").upper())
+    n = re.sub(r"[^A-Z0-9]", "", str(num_factura or "").upper())
+    invalidos = ("", "NA", "NONE", "NULL")
+    if r in invalidos or n in invalidos:
+        return None
+    return f"{r}|{n}"
+
+
+def es_factura_valida(data):
+    total = a_numero(data.get("total", "0"))
+    rif = str(data.get("rif", "N/A")).strip().upper()
+    num_factura = str(data.get("numero_factura", "N/A")).strip().upper()
+    if total <= 0 and rif in ("", "N/A", "NONE") and num_factura in ("", "N/A", "NONE"):
+        return False
+    return True
+
+
+def validar_cuadre_contable(data):
+    exento = a_numero(data.get("monto_exento", "0"))
+    base = a_numero(data.get("base_imponible", "0"))
+    iva = a_numero(data.get("iva", "0"))
+    total = a_numero(data.get("total", "0"))
+
+    suma = round(exento + base + iva, 2)
+    diferencia = round(total - suma, 2)
+
+    if abs(diferencia) > 0.02:
+        return (
+            f"Descuadre en {data.get('proveedor', 'N/A')} "
+            f"(Fact. {data.get('numero_factura', 'N/A')}): "
+            f"Exento ({exento:.2f}) + Base ({base:.2f}) + IVA ({iva:.2f}) = {suma:.2f}, "
+            f"pero Total indica {total:.2f} (Dif: {diferencia:+.2f})."
+        )
+    return None
+
+
+def obtener_hoja_avisos():
+    try:
+        return workbook.worksheet("Avisos_Sistema")
+    except gspread.WorksheetNotFound:
+        hoja_avisos = workbook.add_worksheet(title="Avisos_Sistema", rows=200, cols=4)
+        hoja_avisos.append_row(
+            ["Fecha y Hora", "Archivo", "Estado", "Detalle del Aviso"],
+            value_input_option="USER_ENTERED",
+        )
+        return hoja_avisos
+
+
+def obtener_hoja_control():
+    try:
+        return workbook.worksheet("Control_Archivos")
+    except gspread.WorksheetNotFound:
+        hoja_control = workbook.add_worksheet(title="Control_Archivos", rows=500, cols=3)
+        hoja_control.append_row(
+            ["File_ID", "Archivo", "Facturas_Esperadas"],
+            value_input_option="USER_ENTERED",
+        )
+        try:
+            hoja_control.hide()
+        except Exception:
+            pass
+        return hoja_control
+
+
+def cargar_control_archivos(hoja_control):
+    control = {}
+    filas = hoja_control.get_all_values()
+    for idx, fila in enumerate(filas[1:], start=2):
+        if len(fila) >= 3 and fila[0].strip():
+            try:
+                esperadas = int(fila[2])
+            except ValueError:
+                esperadas = 0
+            control[fila[0].strip()] = {
+                "fila": idx,
+                "nombre": fila[1].strip(),
+                "esperadas": esperadas,
+            }
+    return control
+
+
+def guardar_en_control(hoja_control, control, file_id, nombre_archivo, esperadas):
+    if file_id in control:
+        fila_idx = control[file_id]["fila"]
+        hoja_control.update_cell(fila_idx, 3, esperadas)
+        control[file_id]["esperadas"] = esperadas
+    else:
+        hoja_control.append_row(
+            [file_id, nombre_archivo, esperadas],
+            value_input_option="USER_ENTERED",
+        )
+        control[file_id] = {
+            "fila": len(control) + 2,
+            "nombre": nombre_archivo,
+            "esperadas": esperadas,
+        }
+
+
+def obtener_archivos_ignorados():
+    try:
+        hoja_avisos = obtener_hoja_avisos()
+        filas = hoja_avisos.get_all_values()[1:]
+        return {
+            fila[1].strip()
+            for fila in filas
+            if len(fila) >= 3 and fila[2].strip().upper() == "IGNORADO"
+        }
+    except Exception:
+        return set()
+
+
+def registrar_aviso(nombre_archivo, estado, detalle):
+    try:
+        tz_vet = timezone(timedelta(hours=-4))
+        ahora = datetime.now(tz_vet).strftime("%Y-%m-%d %H:%M:%S")
+        hoja_avisos = obtener_hoja_avisos()
+        hoja_avisos.append_row(
+            [ahora, nombre_archivo, estado, str(detalle)[:300]],
+            value_input_option="USER_ENTERED",
+        )
+    except Exception as e:
+        print(f"  [WARN] No se pudo escribir el aviso en Sheets: {e}")
+
+
 def main():
     # Si la hoja está en blanco, crear los encabezados automáticamente (Columnas A a L)
     encabezados = [
